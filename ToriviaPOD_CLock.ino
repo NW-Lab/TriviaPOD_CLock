@@ -1,10 +1,23 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <time.h>
+#include <esp_sntp.h>
+#include <esp_timer.h>
+#include <sys/time.h>
 
 #include <M5Unified.hpp>
 
 #include "include/config.h"
+#include "ntp_compensation.h"
+
+#ifndef NTP_COMPENSATE_ROUNDTRIP
+#define NTP_COMPENSATE_ROUNDTRIP 1
+#endif
+
+#if NTP_COMPENSATE_ROUNDTRIP != 0 && NTP_COMPENSATE_ROUNDTRIP != 1
+#error "NTP_COMPENSATE_ROUNDTRIP must be 0 or 1"
+#endif
 
 enum class SyncStatus : uint8_t {
     Idle,
@@ -12,13 +25,53 @@ enum class SyncStatus : uint8_t {
     Failure,
 };
 
+enum class AppScreen : uint8_t {
+    Starting,
+    WifiConnecting,
+    WifiConnected,
+    WifiFailure,
+    NtpFailure,
+    Clock,
+};
+
 static SyncStatus syncStatus = SyncStatus::Idle;
+static AppScreen appScreen = AppScreen::Starting;
 static uint32_t lastWifiAttemptMs = 0;
 static uint32_t lastClockDrawMs = 0;
+static uint32_t screenStartedMs = 0;
+static uint32_t lastNtpAttemptMs = 0;
+static bool wifiAttempted = false;
 static int lastDisplayedSecond = -1;
 static int lastSyncHour = -1;
 static bool syncInProgress = false;
 static bool initialSyncRequested = false;
+static uint8_t displayBrightness = CLOCK_BRIGHTNESS;
+
+static LGFX_Sprite screenSprite(&M5.Display);
+
+static void pushScreen() {
+    screenSprite.pushSprite(0, 0);
+}
+
+static void drawStatusScreen(const char* message) {
+    screenSprite.fillScreen(CLOCK_BACKGROUND_COLOR);
+    screenSprite.setTextDatum(middle_center);
+    screenSprite.setFont(&fonts::DejaVu24);
+    screenSprite.setTextColor(CLOCK_TEXT_COLOR, CLOCK_BACKGROUND_COLOR);
+    screenSprite.drawString(message, 233, 233);
+    pushScreen();
+}
+
+static void drawFailureScreen(const char* title, const char* detail) {
+    screenSprite.fillScreen(CLOCK_RING_FAILURE_COLOR);
+    screenSprite.setTextColor(0xFFFF, CLOCK_RING_FAILURE_COLOR);
+    screenSprite.setTextDatum(middle_center);
+    screenSprite.setFont(&fonts::DejaVu24);
+    screenSprite.drawString(title, 233, 205);
+    screenSprite.setFont(&fonts::DejaVu12);
+    screenSprite.drawString(detail, 233, 265);
+    pushScreen();
+}
 
 static void connectWifi() {
     if (WiFi.status() == WL_CONNECTED) {
@@ -26,50 +79,150 @@ static void connectWifi() {
     }
 
     const uint32_t now = millis();
-    if (now - lastWifiAttemptMs < 30000) {
+    if (wifiAttempted && now - lastWifiAttemptMs < 30000) {
         return;
     }
-    lastWifiAttemptMs = now;
 
     if (strlen(WIFI_SSID) == 0) {
         return;
     }
 
+    lastWifiAttemptMs = now;
+    wifiAttempted = true;
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
-static bool synchronizeTime() {
-    if (WiFi.status() != WL_CONNECTED) {
-        syncStatus = SyncStatus::Failure;
+#if NTP_COMPENSATE_ROUNDTRIP
+static bool synchronizeWithCompensation() {
+    IPAddress server;
+    if (WiFi.hostByName(NTP_SERVER, server) != 1) {
+        Serial.println("NTP: DNS lookup failed");
         return false;
     }
 
-    syncInProgress = true;
-    struct tm timeInfo;
-    time_t baselineTime = time(nullptr);
+    WiFiUDP udp;
+    if (!udp.begin(0)) {
+        Serial.println("NTP: UDP socket creation failed");
+        return false;
+    }
+    if (!udp.beginPacket(server, 123)) {
+        Serial.println("NTP: could not begin request");
+        return false;
+    }
 
+    timeval localTime;
+    if (gettimeofday(&localTime, nullptr) != 0) {
+        Serial.println("NTP: could not read local time");
+        return false;
+    }
+    uint8_t request[ntp::packetSize];
+    ntp::makeRequest(request, localTime.tv_sec, localTime.tv_usec);
+    if (udp.write(request, sizeof(request)) != sizeof(request)) {
+        Serial.println("NTP: could not write request");
+        return false;
+    }
+    const int64_t sentAt = esp_timer_get_time();
+    if (!udp.endPacket()) {
+        Serial.println("NTP: could not send request");
+        return false;
+    }
+
+    while (esp_timer_get_time() - sentAt < 8000000LL
+           && WiFi.status() == WL_CONNECTED) {
+        const int length = udp.parsePacket();
+        const int64_t receivedAt = esp_timer_get_time();
+        if (length > 0) {
+            uint8_t response[ntp::packetSize];
+            const bool fromServer = udp.remoteIP() == server
+                                    && udp.remotePort() == 123;
+            const int bytesRead = udp.read(response, sizeof(response));
+            udp.flush();
+            int64_t correctedMicros;
+            if (fromServer && bytesRead == int(sizeof(response))
+                && ntp::correctedTime(response, size_t(bytesRead), request,
+                                      receivedAt - sentAt, &correctedMicros)) {
+                correctedMicros += esp_timer_get_time() - receivedAt;
+                timeval corrected;
+                corrected.tv_sec = correctedMicros / 1000000LL;
+                corrected.tv_usec = correctedMicros % 1000000LL;
+                if (settimeofday(&corrected, nullptr) != 0) {
+                    Serial.println("NTP: could not set system time");
+                    return false;
+                }
+                return true;
+            }
+            Serial.println("NTP: ignored invalid response");
+        }
+        M5.update();
+        delay(1);
+    }
+    Serial.println("NTP: request timed out or Wi-Fi disconnected");
+    return false;
+}
+#else
+static bool synchronizeWithSntp() {
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
     configTzTime(TIMEZONE, NTP_SERVER);
 
     const uint32_t started = millis();
-    while (millis() - started < 8000) {
-        if (getLocalTime(&timeInfo, 100)) {
-            time_t currentTime = time(nullptr);
-            if (difftime(currentTime, baselineTime) != 0
-                || (initialSyncRequested && currentTime > 1000000000)) {
-                syncStatus = SyncStatus::Success;
-                syncInProgress = false;
-                initialSyncRequested = false;
-                return true;
-            }
+    bool success = false;
+    while (millis() - started < 8000 && WiFi.status() == WL_CONNECTED) {
+        if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+            success = true;
+            break;
         }
         M5.update();
         delay(50);
     }
+    sntp_stop();
+    if (!success) {
+        Serial.println("SNTP: request timed out or Wi-Fi disconnected");
+    }
+    return success;
+}
+#endif
 
-    syncStatus = SyncStatus::Failure;
+static bool synchronizeTime() {
+    const bool isInitialSync = initialSyncRequested;
+    if (WiFi.status() != WL_CONNECTED) {
+        syncStatus = SyncStatus::Failure;
+        if (isInitialSync) {
+            appScreen = AppScreen::WifiFailure;
+            drawFailureScreen("Wi-Fi Failed", "Check SSID and password");
+        }
+        return false;
+    }
+
+    lastNtpAttemptMs = millis();
+    if (isInitialSync) {
+        drawStatusScreen("NTP Connecting...");
+    }
+    syncInProgress = true;
+
+    #if NTP_COMPENSATE_ROUNDTRIP
+    const bool success = synchronizeWithCompensation();
+    #else
+    const bool success = synchronizeWithSntp();
+    #endif
+
+    syncStatus = success ? SyncStatus::Success : SyncStatus::Failure;
     syncInProgress = false;
     initialSyncRequested = false;
+    if (success) {
+        appScreen = AppScreen::Clock;
+        lastDisplayedSecond = -1;
+        return true;
+    }
+    if (isInitialSync) {
+        if (WiFi.status() != WL_CONNECTED) {
+            appScreen = AppScreen::WifiFailure;
+            drawFailureScreen("Wi-Fi Failed", "Check Wi-Fi connection");
+        } else {
+            appScreen = AppScreen::NtpFailure;
+            drawFailureScreen("NTP Failed", "Check network and NTP server");
+        }
+    }
     return false;
 }
 
@@ -96,84 +249,172 @@ static void drawClock() {
     }
     lastDisplayedSecond = timeInfo.tm_sec;
 
-    M5.Display.fillScreen(CLOCK_BACKGROUND_COLOR);
-    M5.Display.setTextColor(CLOCK_TEXT_COLOR, CLOCK_BACKGROUND_COLOR);
-    M5.Display.setTextDatum(middle_center);
-    M5.Display.setFont(&fonts::Orbitron_Light_32);
+    screenSprite.fillScreen(CLOCK_BACKGROUND_COLOR);
+    screenSprite.setTextColor(CLOCK_TEXT_COLOR, CLOCK_BACKGROUND_COLOR);
+    screenSprite.setTextDatum(middle_center);
+    screenSprite.setFont(&fonts::DejaVu72);
 
     char clockText[9];
     snprintf(clockText, sizeof(clockText), "%02d:%02d:%02d",
              timeInfo.tm_hour, timeInfo.tm_min, timeInfo.tm_sec);
-    M5.Display.drawString(clockText, M5.Display.width() / 2,
-                          M5.Display.height() / 2);
+    screenSprite.drawString(clockText, 233, 233);
 
     const int elapsedSeconds =
         ((timeInfo.tm_hour * 60 + timeInfo.tm_min) * 60
          + timeInfo.tm_sec - (NTP_SYNC_MINUTE * 60) + 3600) % 3600;
     const int elapsedDegrees = elapsedSeconds * 360 / 3600;
-    const int cx = M5.Display.width() / 2;
-    const int cy = M5.Display.height() / 2;
+    const int cx = 233;
+    const int cy = 233;
 
-    M5.Display.drawArc(cx, cy, 221, 215, 270, 629,
-                       CLOCK_BACKGROUND_COLOR);
-    M5.Display.drawArc(cx, cy, 221, 215, 270,
-                       270 + elapsedDegrees, ringColor());
+    screenSprite.fillArc(cx, cy, 221, 215, 270,
+                         270 + elapsedDegrees, ringColor());
+
+    const int batteryLevel = M5.Power.getBatteryLevel();
+    screenSprite.setFont(&fonts::Font6);
+    screenSprite.setTextDatum(top_left);
+    screenSprite.setTextColor(CLOCK_TEXT_COLOR, CLOCK_BACKGROUND_COLOR);
+    const int batteryIconWidth = 40;
+    const int batteryIconHeight = 20;
+    const int batteryIconX = cx - batteryIconWidth / 2;
+    const int batteryIconY = 40;
+    screenSprite.drawRect(batteryIconX, batteryIconY,
+                          batteryIconWidth, batteryIconHeight,
+                          CLOCK_TEXT_COLOR);
+    screenSprite.fillRect(batteryIconX + batteryIconWidth,
+                          batteryIconY + 5, 5, 10,
+                          CLOCK_TEXT_COLOR);
+    if (batteryLevel >= 0) {
+        const int fillWidth =
+            batteryLevel > 100 ? batteryIconWidth - 4
+                               : (batteryIconWidth - 4) * batteryLevel / 100;
+        screenSprite.fillRect(batteryIconX + 2, batteryIconY + 2,
+                              fillWidth, batteryIconHeight - 4,
+                              batteryLevel <= 20
+                                  ? CLOCK_RING_FAILURE_COLOR
+                                  : CLOCK_RING_SUCCESS_COLOR);
+    } else {
+        screenSprite.fillRect(batteryIconX + 2, batteryIconY + 2,
+                              batteryIconWidth - 4, batteryIconHeight - 4,
+                              0x7BEF);
+    }
 
     if (syncInProgress) {
-        M5.Display.setFont(&fonts::Font8);
-        M5.Display.setTextDatum(bottom_center);
-        M5.Display.drawString("SYNC", cx, cy + 155);
+        screenSprite.setFont(&fonts::Font8);
+        screenSprite.setTextDatum(bottom_center);
+        screenSprite.drawString("SYNC", cx, cy + 155);
     }
+    pushScreen();
 }
 
 void setup() {
     auto cfg = M5.config();
     M5.begin(cfg);
-
+    Serial.begin(115200);
+    delay(1000); // Give some time for the display to initialize
+    
     M5.Display.setRotation(0);
-    M5.Display.setBrightness(160);
-    M5.Display.fillScreen(CLOCK_BACKGROUND_COLOR);
-    M5.Display.setTextColor(CLOCK_TEXT_COLOR, CLOCK_BACKGROUND_COLOR);
-    M5.Display.setTextDatum(middle_center);
-    M5.Display.setFont(&fonts::Orbitron_Light_32);
-    M5.Display.drawString("SYNC", M5.Display.width() / 2,
-                          M5.Display.height() / 2);
-
+    screenSprite.setPsram(true);
+    screenSprite.createSprite(466, 466);
+    M5.Display.setBrightness(displayBrightness);
+    appScreen = AppScreen::Starting;
+    drawStatusScreen("Starting...");
+    screenStartedMs = millis();
     setenv("TZ", TIMEZONE, 1);
     tzset();
-    connectWifi();
-
-    if (strlen(WIFI_SSID) != 0) {
-        const uint32_t started = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
-            M5.update();
-            delay(100);
-        }
-        initialSyncRequested = true;
-        synchronizeTime();
-    }
 }
 
 void loop() {
     M5.update();
-    connectWifi();
 
-    struct tm timeInfo;
-    if (getLocalTime(&timeInfo, 20)) {
-        if (timeInfo.tm_min == NTP_SYNC_MINUTE
+    if (M5.BtnA.wasPressed()) {
+        displayBrightness = displayBrightness > CLOCK_BRIGHTNESS_STEP
+                                ? displayBrightness - CLOCK_BRIGHTNESS_STEP
+                                : CLOCK_BRIGHTNESS_STEP;
+        M5.Display.setBrightness(displayBrightness);
+    }
+    if (M5.BtnB.wasPressed()) {
+        displayBrightness = displayBrightness < (255 - CLOCK_BRIGHTNESS_STEP)
+                                ? displayBrightness + CLOCK_BRIGHTNESS_STEP
+                                : 255;
+        M5.Display.setBrightness(displayBrightness);
+    }
+
+    const uint32_t now = millis();
+    switch (appScreen) {
+    case AppScreen::Starting:
+        if (now - screenStartedMs >= 100) {
+            if (strlen(WIFI_SSID) == 0) {
+                appScreen = AppScreen::WifiFailure;
+                drawFailureScreen("Wi-Fi Failed", "Set Wi-Fi SSID");
+            } else {
+                appScreen = AppScreen::WifiConnecting;
+                drawStatusScreen("WiFi Connecting...");
+                connectWifi();
+            }
+        }
+        break;
+
+    case AppScreen::WifiConnecting:
+        if (WiFi.status() == WL_CONNECTED) {
+            appScreen = AppScreen::WifiConnected;
+            drawStatusScreen("WiFi Connected");
+            screenStartedMs = millis();
+        } else if (now - lastWifiAttemptMs >= 15000) {
+            appScreen = AppScreen::WifiFailure;
+            drawFailureScreen("Wi-Fi Failed", "Check SSID and password");
+        }
+        break;
+
+    case AppScreen::WifiFailure:
+        if (WiFi.status() == WL_CONNECTED) {
+            appScreen = AppScreen::WifiConnected;
+            drawStatusScreen("WiFi Connected");
+            screenStartedMs = millis();
+        } else if (strlen(WIFI_SSID) != 0
+                   && now - lastWifiAttemptMs >= 30000) {
+            appScreen = AppScreen::WifiConnecting;
+            drawStatusScreen("WiFi Connecting...");
+            connectWifi();
+        }
+        break;
+
+    case AppScreen::WifiConnected:
+        if (WiFi.status() != WL_CONNECTED) {
+            appScreen = AppScreen::WifiFailure;
+            drawFailureScreen("Wi-Fi Failed", "Check Wi-Fi connection");
+        } else if (now - screenStartedMs >= 700) {
+            initialSyncRequested = true;
+            synchronizeTime();
+        }
+        break;
+
+    case AppScreen::NtpFailure:
+        if (WiFi.status() != WL_CONNECTED) {
+            appScreen = AppScreen::WifiFailure;
+            drawFailureScreen("Wi-Fi Failed", "Check Wi-Fi connection");
+        } else if (now - lastNtpAttemptMs >= 30000) {
+            initialSyncRequested = true;
+            synchronizeTime();
+        }
+        break;
+
+    case AppScreen::Clock: {
+        connectWifi();
+        struct tm timeInfo;
+        if (getLocalTime(&timeInfo, 20)
+            && timeInfo.tm_min == NTP_SYNC_MINUTE
             && timeInfo.tm_sec == 0
             && timeInfo.tm_hour != lastSyncHour
             && !syncInProgress) {
             lastSyncHour = timeInfo.tm_hour;
             synchronizeTime();
         }
+        if (millis() - lastClockDrawMs >= 100) {
+            lastClockDrawMs = millis();
+            drawClock();
+        }
+        break;
     }
-
-    const uint32_t now = millis();
-    if (now - lastClockDrawMs >= 100) {
-        lastClockDrawMs = now;
-        drawClock();
     }
-
     delay(10);
 }

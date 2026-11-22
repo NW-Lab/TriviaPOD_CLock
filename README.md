@@ -34,15 +34,49 @@ PlatformIOはArduinoフレームワークで `ToriviaPOD_CLock.ino` をビルド
 
 ## 設定
 
+ビルドする前に `include/config_default.h` を `include/config.h` にコピーし、
+コピー先の `WIFI_SSID` と `WIFI_PASSWORD` を使用するWi-Fiの情報に書き換えてください。
+PowerShellでは次のコマンドでコピーできます。
+
+```powershell
+Copy-Item include\config_default.h include\config.h
+```
+
+既に `include/config.h` がある場合、上記のコマンドはその内容を上書きします。
+このファイルは認証情報を含むためGit管理対象外です。サンプルには認証情報を書かないでください。
+
 `include/config.h`で以下をdefineできます。
 
 * `WIFI_SSID`
 * `WIFI_PASSWORD`
 * `NTP_SERVER`（既定値: `ntp.nict.jp`）
 * `NTP_SYNC_MINUTE`（既定値: `50`）
+* `NTP_COMPENSATE_ROUNDTRIP`（既定値: `1`、往復遅延を補正。`0` で従来のSNTP方式）
 * `TIMEZONE`（既定値: `JST-9`）
 * `THEME`（`THEME_DARK` または `THEME_LIGHT`）
+* `CLOCK_BRIGHTNESS`（既定値: `160`）
+* `CLOCK_BRIGHTNESS_STEP`（既定値: `32`）
 
 表示は中央の時刻と、ディスプレイ端の円周進捗です。
 円周は前回の更新から次の更新までの経過を示し、青は直近の取得成功、
 赤は取得失敗です。起動時には即時同期を試みます。
+
+往復遅延の補正では、測定した往復時間からサーバーの処理時間を引き、
+残りの半分を応答時刻に加えます。初回起動時に時計が未設定でも使用できます。
+送受信の経路が非対称な場合やパケット処理時間などによる誤差は残ります。
+
+画面状態は次のとおりです。
+
+* 起動中: 「Starting...」→「WiFi Connecting...」→「WiFi Connected」→「NTP Connecting...」を表示
+* Wi-Fi接続失敗: 赤い「Wi-Fi Failed」画面
+* NTP取得失敗: 赤い「NTP Failed」画面
+* 正常時: 大きい時：分：秒、円周進捗バー、上部のバッテリーアイコン
+
+「Starting...」を表示してから約100ms後にWi-Fi接続を開始します。
+接続またはNTP取得に失敗した場合は失敗画面を表示し、
+前回の試行開始から約30秒後に再試行します。Wi-Fiが先に復旧した場合は、
+接続成功画面に進みます。SSIDが未設定の場合は設定が必要です。
+画面はスプライトに描画してから表示するため、時計や円周のチラつきを抑えます。
+
+左右のボタンで明るさを変更できます。
+左ボタンで暗く、右ボタンで明るくします。

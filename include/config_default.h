@@ -15,8 +15,18 @@
 #ifndef NTP_SYNC_MINUTE
 #define NTP_SYNC_MINUTE 50
 #endif
+#ifndef NTP_COMPENSATE_ROUNDTRIP
+#define NTP_COMPENSATE_ROUNDTRIP 1
+#endif
 #ifndef TIMEZONE
 #define TIMEZONE "JST-9"
+#endif
+
+#ifndef CLOCK_BRIGHTNESS
+#define CLOCK_BRIGHTNESS 160
+#endif
+#ifndef CLOCK_BRIGHTNESS_STEP
+#define CLOCK_BRIGHTNESS_STEP 32
 #endif
 
 // Theme: THEME_DARK or THEME_LIGHT
