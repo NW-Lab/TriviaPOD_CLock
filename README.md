@@ -30,6 +30,8 @@ pio run
 pio run -t upload
 ```
 
+PlatformIOはArduinoフレームワークで `ToriviaPOD_CLock.ino` をビルドします。
+
 ## 設定
 
 `include/config.h`で以下をdefineできます。
