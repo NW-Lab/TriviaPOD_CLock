@@ -308,14 +308,16 @@ static void drawClock() {
 
 void setup() {
     auto cfg = M5.config();
+    delay(500); // Give some time for the display to initialize 
     M5.begin(cfg);
+    delay(500); // Give some time for the display to initialize
     Serial.begin(115200);
-    delay(1000); // Give some time for the display to initialize
     
     M5.Display.setRotation(0);
     screenSprite.setPsram(true);
     screenSprite.createSprite(466, 466);
     M5.Display.setBrightness(displayBrightness);
+    M5.Display.wakeup();
     appScreen = AppScreen::Starting;
     drawStatusScreen("Starting...");
     screenStartedMs = millis();
