@@ -1,8 +1,8 @@
-# ToriviaPOD_CLock
-M5StackのToriviaPODで秒まで正確な時間を表示します.
+# TriviaPOD_CLock
+M5StackのTriviaPODで秒まで正確な時間を表示します.
 
 # Device
-M5Stack ToriviaPOD
+M5Stack TriviaPOD
 　https://docs.m5stack.com/en/core/TriviaPOD
 
 これはM5StackのStopWatchの姉妹機です。
@@ -21,7 +21,7 @@ Arduinoで開発してください。
 # 開発環境
 
 このプロジェクトはArduinoフレームワークで実装しています。
-`ToriviaPOD_CLock.ino`をArduino IDEで開くか、PlatformIOでビルドできます。
+`TriviaPOD_CLock.ino`をArduino IDEで開くか、PlatformIOでビルドできます。
 
 ## PlatformIO
 
@@ -30,7 +30,7 @@ pio run
 pio run -t upload
 ```
 
-PlatformIOはArduinoフレームワークで `ToriviaPOD_CLock.ino` をビルドします。
+PlatformIOはArduinoフレームワークで `src/main.cpp` をビルドします。
 
 ## 設定
 
@@ -54,7 +54,7 @@ Copy-Item include\config_default.h include\config.h
 * `NTP_COMPENSATE_ROUNDTRIP`（既定値: `1`、往復遅延を補正。`0` で従来のSNTP方式）
 * `TIMEZONE`（既定値: `JST-9`）
 * `THEME`（`THEME_DARK` または `THEME_LIGHT`）
-* `CLOCK_BRIGHTNESS`（既定値: `160`）
+* `CLOCK_BRIGHTNESS`（起動時の明るさ。既定値: `128`）
 * `CLOCK_BRIGHTNESS_STEP`（既定値: `32`）
 
 表示は中央の時刻と、ディスプレイ端の円周進捗です。
@@ -78,5 +78,15 @@ Copy-Item include\config_default.h include\config.h
 接続成功画面に進みます。SSIDが未設定の場合は設定が必要です。
 画面はスプライトに描画してから表示するため、時計や円周のチラつきを抑えます。
 
+省電力のため、初回同期の成功後はWi-Fiを停止し、毎時の同期予定時刻の
+約30秒前に再接続します。同期後は成功・失敗にかかわらずWi-Fiを停止します。
+接続できない場合は予定時刻から15秒後に同期失敗とし、次の定期同期で再試行します。
+初回同期に失敗した場合は、従来どおり約30秒ごとに再試行します。
+時計に使わない内蔵IMUも初期化しません。
+初めて時計画面を表示した後、PM_Status_LEDを消灯します。
+消灯操作に失敗した場合はシリアルログに出力し、次の時計描画時に再試行します。
+
 左右のボタンで明るさを変更できます。
 左ボタンで暗く、右ボタンで明るくします。
+既存の `include/config.h` がある場合、起動時の明るさはその
+`CLOCK_BRIGHTNESS` の値で設定してください。

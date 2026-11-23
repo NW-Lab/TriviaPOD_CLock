@@ -9,6 +9,7 @@
 #include <M5Unified.hpp>
 
 #include "include/config.h"
+#include "hourly_sync.h"
 #include "ntp_compensation.h"
 
 #ifndef NTP_COMPENSATE_ROUNDTRIP
@@ -42,11 +43,14 @@ static uint32_t screenStartedMs = 0;
 static uint32_t lastNtpAttemptMs = 0;
 static bool wifiAttempted = false;
 static int lastDisplayedSecond = -1;
-static int lastSyncHour = -1;
 static bool syncInProgress = false;
 static bool initialSyncRequested = false;
+static bool recordInitialClockSync = true;
+static bool clockTimeError = false;
+static bool statusLedOff = false;
 static uint8_t displayBrightness = CLOCK_BRIGHTNESS;
 
+static hourly_sync::Schedule syncSchedule(NTP_SYNC_MINUTE);
 static LGFX_Sprite screenSprite(&M5.Display);
 
 static void pushScreen() {
@@ -73,8 +77,23 @@ static void drawFailureScreen(const char* title, const char* detail) {
     pushScreen();
 }
 
+static bool wifiConnected() {
+    // Wi-Fi status can briefly be stale after the radio is restarted.
+    return WiFi.getMode() != WIFI_OFF
+           && WiFi.status() == WL_CONNECTED
+           && !(WiFi.localIP() == IPAddress(0, 0, 0, 0));
+}
+
+static void stopWifi() {
+    if (!WiFi.mode(WIFI_OFF)) {
+        Serial.println("Wi-Fi: could not turn off");
+        return;
+    }
+    wifiAttempted = false;
+}
+
 static void connectWifi() {
-    if (WiFi.status() == WL_CONNECTED) {
+    if (wifiConnected()) {
         return;
     }
 
@@ -89,8 +108,13 @@ static void connectWifi() {
 
     lastWifiAttemptMs = now;
     wifiAttempted = true;
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    if (!WiFi.mode(WIFI_STA)) {
+        Serial.println("Wi-Fi: could not enable station mode");
+        return;
+    }
+    if (WiFi.begin(WIFI_SSID, WIFI_PASSWORD) == WL_CONNECT_FAILED) {
+        Serial.println("Wi-Fi: could not start connection");
+    }
 }
 
 #if NTP_COMPENSATE_ROUNDTRIP
@@ -175,7 +199,7 @@ static bool synchronizeWithSntp() {
         M5.update();
         delay(50);
     }
-    sntp_stop();
+    esp_sntp_stop();
     if (!success) {
         Serial.println("SNTP: request timed out or Wi-Fi disconnected");
     }
@@ -185,7 +209,7 @@ static bool synchronizeWithSntp() {
 
 static bool synchronizeTime() {
     const bool isInitialSync = initialSyncRequested;
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiConnected()) {
         syncStatus = SyncStatus::Failure;
         if (isInitialSync) {
             appScreen = AppScreen::WifiFailure;
@@ -210,6 +234,9 @@ static bool synchronizeTime() {
     syncInProgress = false;
     initialSyncRequested = false;
     if (success) {
+        if (isInitialSync) {
+            stopWifi();
+        }
         appScreen = AppScreen::Clock;
         lastDisplayedSecond = -1;
         return true;
@@ -304,10 +331,17 @@ static void drawClock() {
         screenSprite.drawString("SYNC", cx, cy + 155);
     }
     pushScreen();
+    if (!statusLedOff) {
+        statusLedOff = M5.Power.M5pm1.setLedEnLevel(false);
+        if (!statusLedOff) {
+            Serial.println("PM1: could not turn off status LED");
+        }
+    }
 }
 
 void setup() {
     auto cfg = M5.config();
+    cfg.internal_imu = false;
     delay(500); // Give some time for the display to initialize
     M5.begin(cfg);
     delay(500); // Give some time for the display to initialize
@@ -401,15 +435,35 @@ void loop() {
         break;
 
     case AppScreen::Clock: {
-        connectWifi();
+        const time_t timestamp = time(nullptr);
         struct tm timeInfo;
-        if (getLocalTime(&timeInfo, 20)
-            && timeInfo.tm_min == NTP_SYNC_MINUTE
-            && timeInfo.tm_sec == 0
-            && timeInfo.tm_hour != lastSyncHour
-            && !syncInProgress) {
-            lastSyncHour = timeInfo.tm_hour;
-            synchronizeTime();
+        if (timestamp == time_t(-1)
+            || localtime_r(&timestamp, &timeInfo) == nullptr
+            || timeInfo.tm_year <= (2016 - 1900)) {
+            if (!clockTimeError) {
+                Serial.println("Clock: could not read valid system time");
+                syncSchedule.cancel();
+                stopWifi();
+                clockTimeError = true;
+            }
+        } else {
+            clockTimeError = false;
+            if (recordInitialClockSync) {
+                syncSchedule.recordInitialSync(timestamp, timeInfo);
+                recordInitialClockSync = false;
+            }
+            const hourly_sync::Action action =
+                syncSchedule.update(timestamp, timeInfo, wifiConnected());
+            if (action == hourly_sync::Action::Connect) {
+                connectWifi();
+            } else if (action == hourly_sync::Action::Synchronize) {
+                synchronizeTime();
+                stopWifi();
+            } else if (action == hourly_sync::Action::ConnectionFailed) {
+                Serial.println("Wi-Fi: timed out before scheduled NTP sync");
+                syncStatus = SyncStatus::Failure;
+                stopWifi();
+            }
         }
         if (millis() - lastClockDrawMs >= 100) {
             lastClockDrawMs = millis();
