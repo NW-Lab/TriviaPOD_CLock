@@ -29,6 +29,14 @@
 #define CLOCK_BRIGHTNESS_STEP 32
 #endif
 
+// Power saving
+#ifndef CLOCK_CPU_FREQUENCY_MHZ
+#define CLOCK_CPU_FREQUENCY_MHZ 80
+#endif
+#ifndef CLOCK_BUTTON_CHECK_INTERVAL_MS
+#define CLOCK_BUTTON_CHECK_INTERVAL_MS 50
+#endif
+
 // Theme: THEME_DARK or THEME_LIGHT
 #ifndef THEME
 #define THEME THEME_DARK
@@ -47,4 +55,22 @@
 
 #define CLOCK_RING_IDLE_COLOR  0x7BEF
 #define CLOCK_RING_SUCCESS_COLOR 0x001F
-#define CLOCK_RING_FAILURE_COLOR 0xF800
+// Dim red keeps the failure ring visible while using less AMOLED power.
+#define CLOCK_RING_FAILURE_COLOR 0x7800
+#define CLOCK_FAILURE_COLOR      0xF800
+
+// Show the blue ring after a successful sync (0: hidden, 1: shown).
+#ifndef CLOCK_SHOW_SUCCESS_RING
+#define CLOCK_SHOW_SUCCESS_RING 0
+#endif
+
+// Ring thickness in pixels.
+#ifndef CLOCK_RING_SUCCESS_WIDTH
+#define CLOCK_RING_SUCCESS_WIDTH 6
+#endif
+#ifndef CLOCK_RING_IDLE_WIDTH
+#define CLOCK_RING_IDLE_WIDTH 6
+#endif
+#ifndef CLOCK_RING_FAILURE_WIDTH
+#define CLOCK_RING_FAILURE_WIDTH 2
+#endif

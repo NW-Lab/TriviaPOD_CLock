@@ -38,11 +38,15 @@ enum class AppScreen : uint8_t {
 static SyncStatus syncStatus = SyncStatus::Idle;
 static AppScreen appScreen = AppScreen::Starting;
 static uint32_t lastWifiAttemptMs = 0;
-static uint32_t lastClockDrawMs = 0;
+static uint32_t lastButtonCheckMs = 0;
 static uint32_t screenStartedMs = 0;
 static uint32_t lastNtpAttemptMs = 0;
 static bool wifiAttempted = false;
 static int lastDisplayedSecond = -1;
+static int lastRingDegrees = -1;
+static int lastBatteryLevel = -2;
+static SyncStatus lastDrawnSyncStatus = SyncStatus::Idle;
+static bool lastDrawnSyncInProgress = false;
 static bool syncInProgress = false;
 static bool initialSyncRequested = false;
 static bool recordInitialClockSync = true;
@@ -57,6 +61,17 @@ static void pushScreen() {
     screenSprite.pushSprite(0, 0);
 }
 
+// The AMOLED panel requires an even x position and width.
+static void pushScreenRegion(int32_t x, int32_t y, int32_t w, int32_t h) {
+    const int32_t left = x & ~1;
+    const int32_t top = y & ~1;
+    const int32_t right = (x + w + 1) & ~1;
+    const int32_t bottom = (y + h + 1) & ~1;
+    M5.Display.setClipRect(left, top, right - left, bottom - top);
+    screenSprite.pushSprite(0, 0);
+    M5.Display.clearClipRect();
+}
+
 static void drawStatusScreen(const char* message) {
     screenSprite.fillScreen(CLOCK_BACKGROUND_COLOR);
     screenSprite.setTextDatum(middle_center);
@@ -67,8 +82,8 @@ static void drawStatusScreen(const char* message) {
 }
 
 static void drawFailureScreen(const char* title, const char* detail) {
-    screenSprite.fillScreen(CLOCK_RING_FAILURE_COLOR);
-    screenSprite.setTextColor(0xFFFF, CLOCK_RING_FAILURE_COLOR);
+    screenSprite.fillScreen(CLOCK_FAILURE_COLOR);
+    screenSprite.setTextColor(0xFFFF, CLOCK_FAILURE_COLOR);
     screenSprite.setTextDatum(middle_center);
     screenSprite.setFont(&fonts::DejaVu24);
     screenSprite.drawString(title, 233, 205);
@@ -274,6 +289,7 @@ static void drawClock() {
     if (timeInfo.tm_sec == lastDisplayedSecond) {
         return;
     }
+    bool fullPush = lastDisplayedSecond < 0;
     lastDisplayedSecond = timeInfo.tm_sec;
 
     screenSprite.fillScreen(CLOCK_BACKGROUND_COLOR);
@@ -285,6 +301,8 @@ static void drawClock() {
     snprintf(clockText, sizeof(clockText), "%02d:%02d:%02d",
              timeInfo.tm_hour, timeInfo.tm_min, timeInfo.tm_sec);
     screenSprite.drawString(clockText, 233, 233);
+    const int clockTextWidth = screenSprite.textWidth(clockText) + 8;
+    const int clockTextHeight = screenSprite.fontHeight() + 4;
 
     const int elapsedSeconds =
         ((timeInfo.tm_hour * 60 + timeInfo.tm_min) * 60
@@ -293,8 +311,18 @@ static void drawClock() {
     const int cx = 233;
     const int cy = 233;
 
-    screenSprite.fillArc(cx, cy, 221, 215, 270,
-                         270 + elapsedDegrees, ringColor());
+    const bool ringVisible =
+        syncStatus != SyncStatus::Success || CLOCK_SHOW_SUCCESS_RING;
+    const int ringDegrees = ringVisible ? elapsedDegrees : -1;
+    if (ringVisible) {
+        const int ringWidth = syncStatus == SyncStatus::Failure
+                                  ? CLOCK_RING_FAILURE_WIDTH
+                                  : syncStatus == SyncStatus::Success
+                                  ? CLOCK_RING_SUCCESS_WIDTH
+                                  : CLOCK_RING_IDLE_WIDTH;
+        screenSprite.fillArc(cx, cy, 221, 221 - ringWidth, 270,
+                             270 + elapsedDegrees, ringColor());
+    }
 
     const int batteryLevel = M5.Power.getBatteryLevel();
     screenSprite.setFont(&fonts::Font6);
@@ -317,7 +345,7 @@ static void drawClock() {
         screenSprite.fillRect(batteryIconX + 2, batteryIconY + 2,
                               fillWidth, batteryIconHeight - 4,
                               batteryLevel <= 20
-                                  ? CLOCK_RING_FAILURE_COLOR
+                                  ? CLOCK_FAILURE_COLOR
                                   : CLOCK_RING_SUCCESS_COLOR);
     } else {
         screenSprite.fillRect(batteryIconX + 2, batteryIconY + 2,
@@ -330,7 +358,23 @@ static void drawClock() {
         screenSprite.setTextDatum(bottom_center);
         screenSprite.drawString("SYNC", cx, cy + 155);
     }
-    pushScreen();
+
+    if (ringDegrees != lastRingDegrees || batteryLevel != lastBatteryLevel
+        || syncStatus != lastDrawnSyncStatus
+        || syncInProgress != lastDrawnSyncInProgress) {
+        fullPush = true;
+    }
+    lastRingDegrees = ringDegrees;
+    lastBatteryLevel = batteryLevel;
+    lastDrawnSyncStatus = syncStatus;
+    lastDrawnSyncInProgress = syncInProgress;
+
+    if (fullPush) {
+        pushScreen();
+    } else {
+        pushScreenRegion(cx - clockTextWidth / 2, cy - clockTextHeight / 2,
+                         clockTextWidth, clockTextHeight);
+    }
     if (!statusLedOff) {
         statusLedOff = M5.Power.M5pm1.setLedEnLevel(false);
         if (!statusLedOff) {
@@ -339,7 +383,25 @@ static void drawClock() {
     }
 }
 
+static void handleButtons() {
+    M5.update();
+
+    if (M5.BtnA.wasPressed()) {
+        displayBrightness = displayBrightness > CLOCK_BRIGHTNESS_STEP
+                                ? displayBrightness - CLOCK_BRIGHTNESS_STEP
+                                : CLOCK_BRIGHTNESS_STEP;
+        M5.Display.setBrightness(displayBrightness);
+    }
+    if (M5.BtnB.wasPressed()) {
+        displayBrightness = displayBrightness < (255 - CLOCK_BRIGHTNESS_STEP)
+                                ? displayBrightness + CLOCK_BRIGHTNESS_STEP
+                                : 255;
+        M5.Display.setBrightness(displayBrightness);
+    }
+}
+
 void setup() {
+    setCpuFrequencyMhz(CLOCK_CPU_FREQUENCY_MHZ);
     auto cfg = M5.config();
     cfg.internal_imu = false;
     delay(500); // Give some time for the display to initialize 
@@ -360,19 +422,9 @@ void setup() {
 }
 
 void loop() {
-    M5.update();
-
-    if (M5.BtnA.wasPressed()) {
-        displayBrightness = displayBrightness > CLOCK_BRIGHTNESS_STEP
-                                ? displayBrightness - CLOCK_BRIGHTNESS_STEP
-                                : CLOCK_BRIGHTNESS_STEP;
-        M5.Display.setBrightness(displayBrightness);
-    }
-    if (M5.BtnB.wasPressed()) {
-        displayBrightness = displayBrightness < (255 - CLOCK_BRIGHTNESS_STEP)
-                                ? displayBrightness + CLOCK_BRIGHTNESS_STEP
-                                : 255;
-        M5.Display.setBrightness(displayBrightness);
+    if (millis() - lastButtonCheckMs >= CLOCK_BUTTON_CHECK_INTERVAL_MS) {
+        lastButtonCheckMs = millis();
+        handleButtons();
     }
 
     const uint32_t now = millis();
@@ -465,10 +517,7 @@ void loop() {
                 stopWifi();
             }
         }
-        if (millis() - lastClockDrawMs >= 100) {
-            lastClockDrawMs = millis();
-            drawClock();
-        }
+        drawClock();
         break;
     }
     }
