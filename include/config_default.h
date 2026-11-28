@@ -36,6 +36,10 @@
 #ifndef CLOCK_BUTTON_CHECK_INTERVAL_MS
 #define CLOCK_BUTTON_CHECK_INTERVAL_MS 50
 #endif
+// Light sleep between checks while Wi-Fi is off (0: off, 1: on).
+#ifndef CLOCK_LIGHT_SLEEP
+#define CLOCK_LIGHT_SLEEP 1
+#endif
 
 // Theme: THEME_DARK or THEME_LIGHT
 #ifndef THEME

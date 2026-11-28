@@ -3,6 +3,7 @@
 #include <WiFiUdp.h>
 #include <time.h>
 #include <esp_sntp.h>
+#include <esp_sleep.h>
 #include <esp_timer.h>
 #include <sys/time.h>
 
@@ -383,6 +384,20 @@ static void drawClock() {
     }
 }
 
+// Light sleep keeps RAM, the display contents and the RTC clock.
+// Wi-Fi must be off because it cannot stay associated during manual sleep.
+static void idleWait(uint32_t ms) {
+#if CLOCK_LIGHT_SLEEP
+    if (appScreen == AppScreen::Clock && WiFi.getMode() == WIFI_OFF) {
+        esp_sleep_enable_timer_wakeup(uint64_t(ms) * 1000ULL);
+        if (esp_light_sleep_start() == ESP_OK) {
+            return;
+        }
+    }
+#endif
+    delay(ms);
+}
+
 static void handleButtons() {
     M5.update();
 
@@ -521,5 +536,5 @@ void loop() {
         break;
     }
     }
-    delay(10);
+    idleWait(10);
 }

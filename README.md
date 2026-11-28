@@ -58,6 +58,10 @@ Copy-Item include\config_default.h include\config.h
 * `CLOCK_BRIGHTNESS_STEP`（既定値: `32`）
 * `CLOCK_CPU_FREQUENCY_MHZ`（既定値: `80`）
 * `CLOCK_BUTTON_CHECK_INTERVAL_MS`（ボタン確認間隔。既定値: `50`）
+* `CLOCK_LIGHT_SLEEP`（Wi-Fi停止中の待ち時間にライトスリープ。既定値: `1`）
+
+`CLOCK_LIGHT_SLEEP` が有効な場合、時計表示中でWi-Fiが停止している間は
+USBシリアル接続が切れることがあります。シリアルログを確認するときは `0` にしてください。
 
 表示は中央の時刻と、ディスプレイ端の円周進捗です。
 円周は前回の更新から次の更新までの経過を示します。省電力のため、
